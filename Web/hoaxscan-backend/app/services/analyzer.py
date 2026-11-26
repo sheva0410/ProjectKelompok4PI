@@ -6,7 +6,7 @@ from functools import lru_cache
 
 from app.config import settings
 from app.services import llm_check, rag
-from app.services.gemini_verifier import verifikasi
+from app.services.gemini_verifier import GeminiGagal, verifikasi
 from app.services.scraper import Article
 
 log = logging.getLogger(__name__)
@@ -63,6 +63,13 @@ def get_classifier():
         return _muat_classifier()
 
 
+# Aturan agregasi AI-07: bobot IndoBERT 0,4 dan Gemini 0,6 bila labelnya sama;
+# bila berbeda, ikut Gemini dengan potongan 0,15 dan jatuh ke tidak_pasti di bawah 0,6.
+BOBOT_CLASSIFIER = 0.4
+POTONGAN_BEDA = 0.15
+MIN_SKOR_BEDA = 0.6
+
+
 def _dari_classifier(label: str, confidence: float, catatan: str) -> AnalysisOutput:
     return AnalysisOutput(
         label=label,
@@ -73,8 +80,62 @@ def _dari_classifier(label: str, confidence: float, catatan: str) -> AnalysisOut
     )
 
 
+def aggregate(clf: dict | None, llm: dict | None, catatan: str = "") -> AnalysisOutput:
+    """Gabungkan hasil IndoBERT dan Gemini menjadi satu hasil akhir (AI-07).
+
+    clf: {"label", "confidence", "confident"} dari IndoBERT, atau None bila teks
+         terlalu pendek untuk dinilai.
+    llm: keluaran gemini_verifier.verifikasi(), atau None bila Gemini tidak
+         dipanggil, tidak tersedia, atau gagal.
+    catatan: kalimat tambahan yang ditempel di akhir penjelasan.
+    """
+    if llm is None:
+        if clf is None:
+            return AnalysisOutput("tidak_pasti", 0.0, "Teks artikel terlalu pendek untuk dinilai." + catatan)
+        if clf["confident"]:
+            return _dari_classifier(clf["label"], clf["confidence"],
+                                    " Verifikasi lanjutan tidak tersedia." + catatan)
+        return AnalysisOutput(
+            label="tidak_pasti",
+            confidence=clf["confidence"],
+            explanation="Skor model belum cukup meyakinkan dan verifikasi lanjutan tidak tersedia, "
+                        "jadi artikel perlu diperiksa sendiri." + catatan,
+            modalitas_dinilai=["teks"],
+        )
+
+    label, skor, penjelasan = llm["label"], llm["confidence"], llm["penjelasan"]
+    if clf is None:
+        pass  # hanya Gemini yang menilai
+    elif label == "tidak_pasti" and not llm["sumber_rujukan"]:
+        # Gemini ragu karena rujukan kurang, bukan menyanggah IndoBERT, jadi dianggap abstain
+        if clf["confident"]:
+            label, skor = clf["label"], clf["confidence"]
+            penjelasan = (f"Model IndoBERT menilai teks artikel ini sebagai {label} dengan keyakinan "
+                          f"{skor:.0%}. Verifikasi Gemini belum bisa memastikan karena rujukan cek "
+                          f"fakta belum memadai: {llm['penjelasan']}")
+        else:
+            penjelasan = f"Rujukan cek fakta belum memadai untuk memastikan. {llm['penjelasan']}"
+    elif label == clf["label"]:
+        skor = BOBOT_CLASSIFIER * clf["confidence"] + (1 - BOBOT_CLASSIFIER) * skor
+    else:
+        skor = max(skor - POTONGAN_BEDA, 0.0)
+        if skor < MIN_SKOR_BEDA:
+            label = "tidak_pasti"
+            penjelasan += (f" Model IndoBERT menilai sebaliknya ({clf['label']}), "
+                           "jadi hasilnya belum bisa dipastikan.")
+
+    return AnalysisOutput(
+        label=label,
+        confidence=round(skor, 4),
+        explanation=penjelasan + catatan,
+        sources=[{"title": r["judul"], "url": r["link"], "tanggal": r.get("tanggal")}
+                 for r in llm["sumber_rujukan"]],
+        modalitas_dinilai=llm["modalitas_dinilai"],
+    )
+
+
 def analyze(article: Article) -> AnalysisOutput:
-    """TITIK SAMBUNG MODUL AI, dengan gerbang dua lapis (AI-06).
+    """TITIK SAMBUNG MODUL AI: gerbang dua lapis (AI-06) lalu agregasi skor (AI-07).
 
     Lapis 1: halaman yang punya gambar atau video selalu diteruskan ke RAG dan
     Gemini, berapa pun skor IndoBERT, karena IndoBERT hanya membaca teks.
@@ -87,6 +148,8 @@ def analyze(article: Article) -> AnalysisOutput:
     ada_media = bool(article.top_image or article.video_urls)
     teks_dinilai = hasil["label"] is not None
     confidence = round(max(hasil["prob_hoax"], 1 - hasil["prob_hoax"]), 4) if teks_dinilai else 0.0
+    clf = ({"label": hasil["label"], "confidence": confidence, "confident": hasil["confident"]}
+           if teks_dinilai else None)
     catatan = ""
     if hasil["status"] == "terpotong":
         catatan = " Artikel sangat panjang, jadi hanya bagian awalnya yang dinilai."
@@ -107,37 +170,22 @@ def analyze(article: Article) -> AnalysisOutput:
              alasan, hasil["label"], hasil["prob_hoax"],
              bool(article.top_image), len(article.video_urls))
 
+    if alasan == "selesai sendiri":
+        return _dari_classifier(hasil["label"], confidence, catatan)
+
     llm = None
     if lanjut:
-        llm = verifikasi(
-            "\n\n".join(filter(None, [article.title, article.text])),
-            classifier={"label": hasil["label"], "confidence": confidence} if teks_dinilai else None,
-            # Korpus RAG diindeks per judul, jadi judul artikel yang paling sebanding
-            rujukan=rag.retrieve(article.title or article.text),
-            gambar_url=article.top_image,
-            video_url=article.video_urls[0] if article.video_urls else None,
-        )
-
-    if llm:
-        # ponytail: hasil Gemini dipakai apa adanya; AI-07 menggantinya dengan aggregate()
-        return AnalysisOutput(
-            label=llm["label"],
-            confidence=round(llm["confidence"], 4),
-            explanation=llm["penjelasan"] + catatan,
-            sources=[{"title": r["judul"], "url": r["link"], "tanggal": r.get("tanggal")}
-                     for r in llm["sumber_rujukan"]],
-            modalitas_dinilai=llm["modalitas_dinilai"],
-        )
-    if not teks_dinilai:
-        return AnalysisOutput("tidak_pasti", 0.0, "Teks artikel terlalu pendek untuk dinilai.")
-    if hasil["confident"]:
-        if ada_media:
-            catatan += " Gambar dan video belum dinilai karena verifikasi lanjutan tidak tersedia."
-        return _dari_classifier(hasil["label"], confidence, catatan)
-    return AnalysisOutput(
-        label="tidak_pasti",
-        confidence=confidence,
-        explanation="Skor model belum cukup meyakinkan dan verifikasi lanjutan tidak tersedia, "
-                    "jadi artikel perlu diperiksa sendiri." + catatan,
-        modalitas_dinilai=["teks"],
-    )
+        try:
+            llm = verifikasi(
+                "\n\n".join(filter(None, [article.title, article.text])),
+                classifier=clf,
+                # Korpus RAG diindeks per judul, jadi judul artikel yang paling sebanding
+                rujukan=rag.retrieve(article.title or article.text),
+                gambar_url=article.top_image,
+                video_url=article.video_urls[0] if article.video_urls else None,
+            )
+        except GeminiGagal as e:
+            catatan += f" {e}"
+    if llm is None and ada_media:
+        catatan += " Gambar dan video belum dinilai."
+    return aggregate(clf, llm, catatan)

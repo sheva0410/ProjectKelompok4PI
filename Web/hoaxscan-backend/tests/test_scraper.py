@@ -2,6 +2,7 @@ import socket
 
 import pytest
 import requests
+import yt_dlp
 
 from app.services import scraper
 from app.services.scraper import ScrapeError, _check_url, extract_article, fetch_html
@@ -139,3 +140,53 @@ def test_halaman_tanpa_isi_ditolak(dns_publik, monkeypatch):
     )
     with pytest.raises(ScrapeError, match="Isi artikel tidak ditemukan"):
         extract_article("https://contoh.com/a")
+
+
+def test_halaman_video_tanpa_artikel_diterima(dns_publik, monkeypatch):
+    """Halaman video: teksnya hanya deskripsi, isinya ada di video."""
+    body = (
+        '<html><head><title>Video Uji</title>'
+        '<meta property="og:description" content="Deskripsi singkat video uji.">'
+        '<meta property="og:video:url" content="https://www.youtube.com/embed/dQw4w9WgXcQ">'
+        "</head><body><p>pendek</p></body></html>"
+    )
+    monkeypatch.setattr(requests, "get", lambda *a, **k: ResponPalsu(body=body))
+    a = extract_article("https://contoh.com/video/1")
+    assert a.video_urls == ["https://www.youtube.com/embed/dQw4w9WgXcQ"]
+    assert a.text
+
+
+class YoutubeDLPalsu:
+    info = {"title": "Judul Video", "description": "Deskripsi video.",
+            "thumbnail": "https://i.ytimg.com/vi/x/hq.jpg"}
+
+    def __init__(self, opsi):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+    def extract_info(self, url, download):
+        if self.info is None:
+            raise yt_dlp.utils.DownloadError("Video unavailable")
+        return self.info
+
+
+def test_link_youtube_lewat_yt_dlp_tanpa_baca_halaman(dns_publik, monkeypatch):
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", YoutubeDLPalsu)
+    monkeypatch.setattr(requests, "get", lambda *a, **k: pytest.fail("halaman tidak boleh diambil"))
+    a = extract_article("https://youtu.be/dQw4w9WgXcQ")
+    assert a.title == "Judul Video"
+    assert a.text == "Deskripsi video."
+    assert a.top_image == "https://i.ytimg.com/vi/x/hq.jpg"
+    assert a.video_urls == ["https://www.youtube.com/watch?v=dQw4w9WgXcQ"]
+
+
+def test_video_youtube_dihapus_ditolak(dns_publik, monkeypatch):
+    monkeypatch.setattr(YoutubeDLPalsu, "info", None)
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", YoutubeDLPalsu)
+    with pytest.raises(ScrapeError, match="Video YouTube tidak tersedia"):
+        extract_article("https://www.youtube.com/watch?v=dQw4w9WgXcQ")

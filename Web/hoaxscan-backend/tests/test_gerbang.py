@@ -53,7 +53,7 @@ def test_ragu_tanpa_media_diteruskan_ke_gemini(pipa, caplog):
         out = analyzer.analyze(Article("Judul", TEKS))
     assert len(pipa.panggilan) == 1
     kw = pipa.panggilan[0]
-    assert kw["classifier"] == {"label": "fakta", "confidence": 0.7}
+    assert kw["classifier"] == {"label": "fakta", "confidence": 0.7, "confident": False}
     assert kw["rujukan"] == [RUJUKAN]
     assert kw["gambar_url"] is None and kw["video_url"] is None
     assert out.label == "hoax"
@@ -96,6 +96,16 @@ def test_gemini_tidak_tersedia_tidak_dipanggil(pipa, monkeypatch, caplog):
     assert pipa.panggilan == []
     assert (out.label, out.confidence) == ("tidak_pasti", 0.6)
     assert "Gemini tidak tersedia" in caplog.text
+
+
+def test_gemini_gagal_pesannya_masuk_penjelasan(pipa, monkeypatch):
+    def gagal(teks, **kw):
+        raise analyzer.GeminiGagal("Kuota verifikasi Gemini sedang habis, silakan coba lagi nanti.")
+
+    monkeypatch.setattr(analyzer, "verifikasi", gagal)
+    out = analyzer.analyze(Article("Judul", TEKS, top_image="https://contoh.com/a.jpg"))
+    assert (out.label, out.confidence) == ("hoax", 0.95)
+    assert "Kuota verifikasi Gemini sedang habis" in out.explanation
 
 
 def test_gemini_gagal_pada_halaman_bergambar_pakai_classifier(pipa):

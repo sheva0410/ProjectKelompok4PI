@@ -1,7 +1,6 @@
 import json
 import logging
 import re
-import time
 
 import requests
 from google import genai
@@ -21,9 +20,21 @@ TIMEOUT_MS = 30_000
 MAX_GAMBAR = 7 * 1024 * 1024  # batas aman di bawah batas request inline Gemini
 # Format gambar yang diterima Gemini. Format lain (svg, gif, avif) dilewati.
 MIME_GAMBAR = {"image/jpeg", "image/png", "image/webp", "image/heic", "image/heif"}
-# ponytail: retry 503 sederhana untuk AI-03; AI-08 menggantinya dengan backoff 2-4-8 dan 429
-RETRY_503 = 3
-JEDA_503 = 2
+# AI-08: 429 (kuota atau rate limit) dan 503 (server sibuk) diulang oleh retry bawaan
+# google-genai dengan jeda naik sekitar 2, 4, lalu 8 detik (ditambah jitter acak hingga
+# 1 detik), maksimal 3 kali ulang. Kode lain, termasuk 400, 401, dan 404, langsung gagal
+# karena mengulang tidak akan menolong. Berlaku untuk semua panggilan lewat client ini,
+# termasuk upload video ke Files API.
+RETRY = types.HttpRetryOptions(attempts=4, initial_delay=2, exp_base=2, http_status_codes=[429, 503])
+PESAN_GAGAL = {
+    429: "Kuota verifikasi Gemini sedang habis, silakan coba lagi nanti.",
+    503: "Server Gemini sedang sibuk, silakan coba lagi beberapa saat lagi.",
+}
+PESAN_GAGAL_UMUM = "Verifikasi Gemini sedang gagal, silakan coba lagi nanti."
+
+
+class GeminiGagal(Exception):
+    """Panggilan Gemini gagal. Pesannya aman ditampilkan ke pengguna."""
 
 PROMPT = """Kamu adalah pemeriksa fakta untuk berita berbahasa Indonesia.
 Nilai apakah klaim utama pada ARTIKEL di bawah ini hoax, fakta, atau tidak_pasti.
@@ -62,7 +73,8 @@ MEDIA_GAMBAR = (
 MEDIA_VIDEO = (
     "1 video dari halaman artikel (dilampirkan). Nilai apakah kejadian di video cocok "
     "dengan klaim artikel, dan sebutkan bila video tampak dipotong dari konteksnya atau "
-    "hasil rekayasa. Sebut isi video secara spesifik di penjelasan."
+    "hasil rekayasa. Sebut isi video secara spesifik di penjelasan. Video YouTube yang "
+    "panjang hanya dilampirkan 3 menit pertamanya."
 )
 
 
@@ -113,38 +125,36 @@ def unduh_gambar(url: str) -> types.Part | None:
 
 
 def _generate(client, contents):
-    for percobaan in range(1, RETRY_503 + 1):
-        try:
-            return client.models.generate_content(
-                model=settings.gemini_model,
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    response_mime_type="application/json",
-                    temperature=0.2,
-                    # Tanpa tool, jadi AFC dimatikan agar tidak muncul peringatan di log
-                    automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-                ),
-            )
-        except errors.APIError as e:
-            if e.code != 503 or percobaan == RETRY_503:
-                raise
-            log.warning("Gemini 503, percobaan %s dari %s, ulangi %s detik lagi",
-                        percobaan, RETRY_503, JEDA_503)
-            time.sleep(JEDA_503)
+    return client.models.generate_content(
+        model=settings.gemini_model,
+        contents=contents,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            temperature=0.2,
+            # Tanpa tool, jadi AFC dimatikan agar tidak muncul peringatan di log
+            automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        ),
+    )
 
 
 def _nilai_dengan_video(client, kirim, video_url: str) -> str | None:
     """Coba nilai artikel bersama video. Kembalikan teks balasan, atau None bila
     video tidak bisa dipakai sehingga pemanggil menilai tanpa video."""
-    if not gemini_video.video_layak(video_url):
-        return None
     yt = gemini_video.youtube_watch(video_url)
     if yt:
-        # Jalur 1: link YouTube langsung, tanpa download
+        # Jalur 1: link YouTube langsung, tanpa download. Video panjang tidak dibuang,
+        # tapi hanya MAX_DURASI detik pertama yang dikirim agar token tetap kecil.
         try:
-            return kirim(types.Part(file_data=types.FileData(file_uri=yt)))
+            return kirim(types.Part(
+                file_data=types.FileData(file_uri=yt),
+                video_metadata=types.VideoMetadata(end_offset=f"{gemini_video.MAX_DURASI}s"),
+            ))
         except errors.ClientError as e:
+            if e.code == 429:
+                raise  # kuota habis: jalur Files API juga akan ditolak
             log.warning("Link YouTube langsung ditolak (%s), coba lewat Files API", e.code)
+    if not gemini_video.video_layak(video_url):
+        return None
     # Jalur 2: download lalu upload ke Files API; file selalu dihapus setelahnya
     try:
         with gemini_video.upload_video(client, video_url) as berkas:
@@ -166,7 +176,8 @@ def verifikasi(teks: str, classifier: dict | None = None,
     video_url: salah satu Article.video_urls, boleh None.
 
     Kembalikan {label, confidence, penjelasan, sumber_rujukan, modalitas_dinilai},
-    atau None bila Gemini tidak tersedia, panggilan gagal, atau balasan tidak valid.
+    atau None bila Gemini tidak tersedia atau balasannya tidak valid.
+    Lempar GeminiGagal bila panggilan tetap gagal setelah diulang.
     Gambar atau video yang gagal diproses dilewati; artikel tetap dinilai.
     """
     if not llm_check.LLM_TERSEDIA:
@@ -188,15 +199,16 @@ def verifikasi(teks: str, classifier: dict | None = None,
     try:
         client = genai.Client(
             api_key=settings.gemini_api_key,
-            http_options=types.HttpOptions(timeout=TIMEOUT_MS),
+            http_options=types.HttpOptions(timeout=TIMEOUT_MS, retry_options=RETRY),
         )
         raw = _nilai_dengan_video(client, kirim, video_url) if video_url else None
         ada_video = raw is not None
         if raw is None:
             raw = kirim()
-    except Exception:
-        log.exception("Panggilan Gemini gagal")
-        return None
+    except Exception as e:
+        kode = getattr(e, "code", None)
+        log.exception("Panggilan Gemini gagal (kode %s): %s", kode, e)
+        raise GeminiGagal(PESAN_GAGAL.get(kode, PESAN_GAGAL_UMUM)) from e
 
     try:
         data = _urai(raw)

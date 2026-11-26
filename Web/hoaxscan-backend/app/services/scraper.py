@@ -60,7 +60,36 @@ def fetch_html(url: str) -> tuple[str, str]:
     return resp.text, resp.url
 
 
+def _artikel_youtube(url: str) -> Article:
+    """Judul dan deskripsi video YouTube lewat yt-dlp.
+
+    Halaman YouTube tidak selalu memuat meta og: untuk scraper, jadi isinya
+    tidak bisa diandalkan; isi yang dinilai ada di videonya sendiri.
+    """
+    import yt_dlp
+
+    from app.services import gemini_video  # diimpor di sini: gemini_video mengimpor modul ini
+
+    _check_url(url)
+    try:
+        with yt_dlp.YoutubeDL(gemini_video._YDL_DASAR) as ydl:
+            info = ydl.extract_info(url, download=False)
+    except yt_dlp.utils.DownloadError:
+        raise ScrapeError("Video YouTube tidak tersedia (dihapus, privat, atau dibatasi)")
+    return Article(
+        title=info.get("title"),
+        text=info.get("description") or "",
+        top_image=info.get("thumbnail"),
+        video_urls=[url],
+    )
+
+
 def extract_article(url: str) -> Article:
+    from app.services.gemini_video import youtube_watch
+
+    yt = youtube_watch(url)
+    if yt:
+        return _artikel_youtube(yt)
     html, final_url = fetch_html(url)
     try:
         na = NewsArticle(final_url, language="id")
@@ -70,12 +99,16 @@ def extract_article(url: str) -> Article:
     except Exception:
         raise ScrapeError("Gagal membaca isi halaman")
 
-    if not text or len(text) < MIN_TEXT_LEN:
-        raise ScrapeError(
-            "Isi artikel tidak ditemukan (halaman kosong, terkunci, atau butuh login)"
-        )
-    title = na.title or None
     top_image, video_urls = find_media(html, final_url)
+    if not text or len(text) < MIN_TEXT_LEN:
+        # Halaman video hampir tanpa teks; isinya ada di video, jadi tetap
+        # diterima dan deskripsinya dipakai sebagai teks.
+        if not video_urls:
+            raise ScrapeError(
+                "Isi artikel tidak ditemukan (halaman kosong, terkunci, atau butuh login)"
+            )
+        text = text or na.meta_description or ""
+    title = na.title or None
     return Article(
         title=title, text=text, top_image=top_image, video_urls=video_urls
     )

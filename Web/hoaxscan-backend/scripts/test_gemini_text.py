@@ -13,7 +13,7 @@ from google import genai
 
 from app.config import settings
 from app.services import llm_check
-from app.services.gemini_verifier import verifikasi
+from app.services.gemini_verifier import GeminiGagal, verifikasi
 from app.services.scraper import ScrapeError, extract_article
 
 logging.basicConfig(level=logging.WARNING)
@@ -34,7 +34,11 @@ for i, url in enumerate(urls, 1):
         continue
     gambar = artikel.top_image if pakai_gambar else None
     video = artikel.video_urls[0] if pakai_video and artikel.video_urls else None
-    hasil = verifikasi(artikel.text, gambar_url=gambar, video_url=video)
+    try:
+        hasil = verifikasi(artikel.text, gambar_url=gambar, video_url=video)
+    except GeminiGagal as e:
+        hasil = None
+        print(f"{i}. GEMINI GAGAL: {e}")
     print(f"{i}. {artikel.title}\n   gambar: {gambar}\n   video : {video}\n   {hasil}")
     terurai += hasil is not None
 print(f"\n{terurai}/{len(urls)} balasan terurai")
